@@ -8,9 +8,9 @@ jobs:
     runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
-      - name: Build MFSearchUnlock-v3.dylib
+      - name: Build MFSearchUnlock-v4.dylib
         run: bash build.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: MFSearchUnlock-v3
-          path: dist/MFSearchUnlock-v3.dylib
+          name: MFSearchUnlock-v4
+          path: dist/MFSearchUnlock-v4.dylib

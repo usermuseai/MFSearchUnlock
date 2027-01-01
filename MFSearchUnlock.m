@@ -1,26 +1,32 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 
-// MFSearchUnlock v3 — companion dylib for MFcookieodd (密友独立版).
+// MFSearchUnlock v4 — companion dylib for MFcookieodd (密友独立版).
 // Type the unlock password in WeChat's home search bar to reveal hidden
 // friends, like the old MiYou. Does NOT hook the main session list,
 // its cells, or its data source. It only:
 //   1. watches home search text via NewMainFrameViewController's
 //      mmSearchBarTextDidChange: (the entry old MiYou hooked; v2's
 //      UITextField notification never fired for WeChat home search),
-//      with UISearchBar/MMUISearchBar setText: + notification fallbacks,
+//      with UISearchBar/MMUISearchBar setText: + notification fallbacks.
+//      v4: hooks install only after app launch finishes (v3 installed
+//      them synchronously in +load/constructor and its load-proof
+//      alert never appeared); the proof alert is independent of
+//      hook-install success,
 //   2. flips MFcookieodd's own enableHideMode config flag at runtime,
 //   3. asks the main frame to reload so revealed sessions actually show.
 // A diagnostic alert reports each step so one screenshot locates failures.
 
 static NSString *const kPasswordKey = @"MFSearchUnlock.password";
-static NSString *const kLoadCountKey = @"MFSearchUnlock.loadCountV3";
+static NSString *const kLoadCountKey = @"MFSearchUnlock.loadCountV4";
 static BOOL gWeUnlocked = NO;          // we flipped enableHideMode off
 static NSString *gPendingCommand = nil;
 static NSUInteger gCommandGen = 0;
 static NSString *gLastHandledText = nil;
 static NSTimeInterval gLastHandledAt = 0;
-static NSString *gListenerPath = @"未安装";
+static NSString *gListenerPath = @"待重试（启动完成后再安装）";
+static BOOL gInstallAttempted = NO;
+static BOOL gProofScheduled = NO;
 
 static UIWindow *MFWindow(void) {
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
@@ -182,7 +188,7 @@ static void MFUnlock(void) {
             flagLine = @"隐藏开关: 未切换";
         }
         BOOL reloaded = MFReloadMainList();
-        MFAlert(@"密友搜索解锁 v3",
+        MFAlert(@"密友搜索解锁 v4",
             [NSString stringWithFormat:@"%@\n%@\n主页刷新: %@\n监听路径: %@",
                 cfgLine, flagLine, reloaded ? @"已reload" : @"未找到主页",
                 gListenerPath]);
@@ -240,7 +246,7 @@ static BOOL MFHandleSearchText(NSString *text, id searchObj) {
                 [NSUserDefaults.standardUserDefaults setObject:gPendingCommand
                                                         forKey:kPasswordKey];
                 gPendingCommand = nil;
-                MFAlert(@"密友搜索解锁 v3",
+                MFAlert(@"密友搜索解锁 v4",
                         @"解锁密码已更新。之后在主页搜索框输入新密码即可解锁。");
             });
             return YES;
@@ -302,30 +308,50 @@ static void MFHookMMBarSetText(id self, SEL _cmd, id text) {
 }
 
 static BOOL gInstalledMain = NO, gInstalledBar = NO, gInstalledMMBar = NO;
+// Called only after UIApplicationDidFinishLaunching (plus a late
+// fallback timer). Never from +load/constructor: v3 swizzled WeChat
+// and UIKit classes synchronously during dyld load, before the
+// load-proof alert was even scheduled, and that alert never showed.
+// Each swizzle is isolated so one failure cannot block the others
+// or the proof alert.
 static void MFInstallHooks(void) {
-    @try {
-        if (!gInstalledMain)
+    gInstallAttempted = YES;
+    if (!gInstalledMain) {
+        @try {
             gInstalledMain = MFSwizzle(objc_getClass("NewMainFrameViewController"),
                 @selector(mmSearchBarTextDidChange:),
                 (MFIMP)MFHookMMSearch, &gOrigMMSearch);
-        if (!gInstalledBar)
+        } @catch (__unused NSException *e) {}
+    }
+    if (!gInstalledBar) {
+        @try {
             gInstalledBar = MFSwizzle(UISearchBar.class, @selector(setText:),
                 (MFIMP)MFHookBarSetText, &gOrigBarSetText);
-        if (!gInstalledMMBar) {
+        } @catch (__unused NSException *e) {}
+    }
+    if (!gInstalledMMBar) {
+        @try {
             Class mmBar = objc_getClass("MMUISearchBar");
             if (mmBar && mmBar != UISearchBar.class)
                 gInstalledMMBar = MFSwizzle(mmBar, @selector(setText:),
                     (MFIMP)MFHookMMBarSetText, &gOrigMMBarSetText);
-        }
-        gListenerPath = gInstalledMain
-            ? @"主页搜索回调(mmSearchBarTextDidChange:)+兜底"
-            : (gInstalledMMBar ? @"MMUISearchBar setText:+兜底"
-               : (gInstalledBar ? @"UISearchBar setText:+兜底"
-                                : @"仅文本框通知兜底"));
-    } @catch (__unused NSException *e) {}
+        } @catch (__unused NSException *e) {}
+    }
+    gListenerPath = gInstalledMain
+        ? @"已装上：主页搜索回调(mmSearchBarTextDidChange:)+兜底"
+        : (gInstalledMMBar ? @"已装上：MMUISearchBar setText:+兜底"
+           : (gInstalledBar ? @"已装上：UISearchBar setText:+兜底"
+                            : @"未装上：仅文本框通知兜底"));
 }
 
 static void MFSearchUnlockInit(void);
+static void MFShowLoadProof(int attempts);
+static void MFScheduleProof(NSTimeInterval delay) {
+    if (gProofScheduled) return;
+    gProofScheduled = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ MFShowLoadProof(20); });
+}
 @interface MFSearchUnlockObserver : NSObject
 @end
 @implementation MFSearchUnlockObserver
@@ -344,6 +370,16 @@ static void MFSearchUnlockInit(void);
     } @catch (__unused NSException *e) {}
 }
 - (void)didEnterBackground:(NSNotification *)note { MFRehide(); }
+- (void)didFinishLaunching:(NSNotification *)note {
+    // App is up: now it is safe to touch WeChat/UIKit classes.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ MFInstallHooks(); });
+    // Retry once in case WeChat classes register late.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ MFInstallHooks(); });
+    // Proof alert ~2s after launch, independent of install result.
+    MFScheduleProof(2);
+}
 @end
 
 static void MFShowLoadProof(int attempts) {
@@ -359,13 +395,12 @@ static void MFShowLoadProof(int attempts) {
         return;
     }
     [ud setInteger:shown + 1 forKey:kLoadCountKey];
-    MFInstallHooks(); // retry in case WeChat classes registered late
     NSString *base = needPassword
-        ? @"MFSearchUnlock v3 已加载。设置解锁密码后，在微信主页搜索框输入密码即可解锁显示密友。改密码：在搜索框输入 改密友密码=新密码，停顿1秒多自动生效。"
-        : @"MFSearchUnlock v3 已加载。在主页搜索框输入解锁密码即可解锁显示密友。";
+        ? @"MFSearchUnlock v4 已加载。设置解锁密码后，在微信主页搜索框输入密码即可解锁显示密友。改密码：在搜索框输入 改密友密码=新密码，停顿1秒多自动生效。"
+        : @"MFSearchUnlock v4 已加载。在主页搜索框输入解锁密码即可解锁显示密友。";
     NSString *msg = [NSString stringWithFormat:@"%@\n监听路径: %@", base, gListenerPath];
     UIAlertController *a = [UIAlertController
-        alertControllerWithTitle:@"密友搜索解锁 v3"
+        alertControllerWithTitle:@"密友搜索解锁 v4"
         message:msg
         preferredStyle:UIAlertControllerStyleAlert];
     if (needPassword) {
@@ -393,21 +428,25 @@ static void MFSearchUnlockInit(void) {
     @autoreleasepool {
         if (gObserver) return;
         gObserver = [MFSearchUnlockObserver new];
-        MFInstallHooks();
-        // WeChat classes should already be registered, but retry a
-        // couple of times in case injection happens very early.
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ MFInstallHooks(); });
+        // v2 baseline: only register observers here. Do NOT touch any
+        // WeChat/UIKit class in +load/constructor (v3 did, and its
+        // load-proof alert regressed). Hooks install after
+        // UIApplicationDidFinishLaunching; see didFinishLaunching:.
         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
         [nc addObserver:gObserver selector:@selector(textChanged:)
                    name:UITextFieldTextDidChangeNotification object:nil];
         [nc addObserver:gObserver selector:@selector(didEnterBackground:)
                    name:UIApplicationDidEnterBackgroundNotification object:nil];
-        // Load proof ~2s after launch (first 3 launches, or until a
-        // password is set) so the user can tell "not loaded" apart
-        // from "listener did not fire".
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ MFShowLoadProof(20); });
+        [nc addObserver:gObserver selector:@selector(didFinishLaunching:)
+                   name:UIApplicationDidFinishLaunchingNotification object:nil];
+        // Fallbacks in case injection happens after launch already
+        // finished (notification missed): install + proof anyway.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(7 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (!gInstallAttempted) MFInstallHooks();
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ MFScheduleProof(0); });
     }
 }
 __attribute__((constructor))

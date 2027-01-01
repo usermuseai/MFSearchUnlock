@@ -12,6 +12,7 @@ enum { UIAlertActionStyleDefault = 0, UIAlertActionStyleCancel = 1,
 
 extern NSString *const UITextFieldTextDidChangeNotification;
 extern NSString *const UIApplicationDidEnterBackgroundNotification;
+extern NSString *const UIApplicationDidFinishLaunchingNotification;
 
 @interface UIResponder : NSObject
 - (BOOL)resignFirstResponder;
