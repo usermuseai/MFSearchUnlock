@@ -1,7 +1,7 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 
-// MFSearchUnlock v1 — companion dylib for MFcookieodd (密友独立版).
+// MFSearchUnlock v2 — companion dylib for MFcookieodd (密友独立版).
 // Type the unlock password in WeChat's home search bar to reveal hidden
 // friends, like the old MiYou. Does NOT hook the main session list,
 // its cells, or its data source. It only:
@@ -11,6 +11,7 @@
 // A diagnostic alert reports each step so one screenshot locates failures.
 
 static NSString *const kPasswordKey = @"MFSearchUnlock.password";
+static NSString *const kLoadCountKey = @"MFSearchUnlock.loadCount";
 static BOOL gWeUnlocked = NO;          // we flipped enableHideMode off
 static NSTimer *gCommandTimer = nil;
 static NSString *gPendingCommand = nil;
@@ -29,10 +30,15 @@ static UIViewController *MFTopVC(void) {
     while (vc.presentedViewController) vc = vc.presentedViewController;
     return vc;
 }
-static void MFAlert(NSString *title, NSString *msg) {
+static void MFAlertRetry(NSString *title, NSString *msg, int attempts) {
     dispatch_async(dispatch_get_main_queue(), ^{
         UIViewController *vc = MFTopVC();
-        if (!vc) return;
+        if (!vc || !vc.view.window) {
+            if (attempts > 0)
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{ MFAlertRetry(title, msg, attempts - 1); });
+            return;
+        }
         UIAlertController *a = [UIAlertController alertControllerWithTitle:title
             message:msg preferredStyle:UIAlertControllerStyleAlert];
         [a addAction:[UIAlertAction actionWithTitle:@"知道了"
@@ -40,6 +46,7 @@ static void MFAlert(NSString *title, NSString *msg) {
         [vc presentViewController:a animated:YES completion:nil];
     });
 }
+static void MFAlert(NSString *title, NSString *msg) { MFAlertRetry(title, msg, 20); }
 static NSString *MFPassword(void) {
     return [NSUserDefaults.standardUserDefaults stringForKey:kPasswordKey];
 }
@@ -169,7 +176,7 @@ static void MFUnlock(void) {
             flagLine = @"隐藏开关: 未切换";
         }
         BOOL reloaded = MFReloadMainList();
-        MFAlert(@"密友搜索解锁 v1",
+        MFAlert(@"密友搜索解锁 v2",
             [NSString stringWithFormat:@"%@\n%@\n主页刷新: %@",
                 cfgLine, flagLine, reloaded ? @"已reload" : @"未找到主页"]);
     });
@@ -207,17 +214,21 @@ static void MFClearSearch(UITextField *field, UISearchBar *bar) {
     } @catch (__unused NSException *e) {}
 }
 
+static void MFSearchUnlockInit(void);
 @interface MFSearchUnlockObserver : NSObject
 @end
 @implementation MFSearchUnlockObserver
++ (void)load { MFSearchUnlockInit(); }
 - (void)textChanged:(NSNotification *)note {
     @try {
         UITextField *field = note.object;
         if (![field isKindOfClass:UITextField.class]) return;
+        if (field.secureTextEntry) return; // our own setup alert field
+        // v2: no search-bar-type guard. WeChat's home search may be a
+        // custom view/controller, so match purely on text content:
+        // the change-password prefix or an exact password match.
+        // Ordinary typing has zero side effects.
         UISearchBar *bar = MFSearchBarOf(field);
-        BOOL looksSearch = bar != nil ||
-            [field.placeholder containsString:@"搜索"];
-        if (!looksSearch) return;
         NSString *text = field.text ?: @"";
 
         // Password change command: 改密友密码=新密码 (debounced, so the
@@ -246,49 +257,69 @@ static void MFClearSearch(UITextField *field, UISearchBar *bar) {
             [NSUserDefaults.standardUserDefaults setObject:gPendingCommand
                                                     forKey:kPasswordKey];
             gPendingCommand = nil;
-            MFAlert(@"密友搜索解锁 v1", @"解锁密码已更新。之后在主页搜索框输入新密码即可解锁。");
+            MFAlert(@"密友搜索解锁 v2", @"解锁密码已更新。之后在主页搜索框输入新密码即可解锁。");
         }
     } @catch (__unused NSException *e) {}
 }
 - (void)didEnterBackground:(NSNotification *)note { MFRehide(); }
 @end
 
-static void MFShowSetupIfNeeded(void) {
-    if (MFPassword().length) return;
+static void MFShowLoadProof(int attempts) {
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    NSInteger shown = [ud integerForKey:kLoadCountKey];
+    BOOL needPassword = !MFPassword().length;
+    if (!needPassword && shown >= 3) return;
     UIViewController *vc = MFTopVC();
-    if (!vc || vc.presentedViewController) return;
+    if (!vc || !vc.view.window || vc.presentedViewController) {
+        if (attempts > 0)
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ MFShowLoadProof(attempts - 1); });
+        return;
+    }
+    [ud setInteger:shown + 1 forKey:kLoadCountKey];
+    NSString *msg = needPassword
+        ? @"MFSearchUnlock v2 已加载。设置解锁密码后，在微信主页搜索框输入密码即可解锁显示密友。改密码：在搜索框输入 改密友密码=新密码，停顿1秒多自动生效。"
+        : @"MFSearchUnlock v2 已加载。在主页搜索框输入解锁密码即可解锁显示密友。";
     UIAlertController *a = [UIAlertController
-        alertControllerWithTitle:@"密友搜索解锁 v1"
-        message:@"设置解锁密码。之后在微信主页搜索框输入密码，即可解锁显示密友。改密码：在搜索框输入 改密友密码=新密码，停顿1秒多自动生效。"
+        alertControllerWithTitle:@"密友搜索解锁 v2"
+        message:msg
         preferredStyle:UIAlertControllerStyleAlert];
-    NSString *placeholder = @"解锁密码";
-    [a addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = placeholder;
-        tf.secureTextEntry = YES;
-    }];
-    [a addAction:[UIAlertAction actionWithTitle:@"保存"
-        style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            NSString *pw = a.textFields.firstObject.text;
-            if (pw.length) {
-                [NSUserDefaults.standardUserDefaults setObject:pw forKey:kPasswordKey];
-            }
-        }]];
-    [a addAction:[UIAlertAction actionWithTitle:@"稍后再说"
-        style:UIAlertActionStyleCancel handler:nil]];
+    if (needPassword) {
+        [a addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+            tf.placeholder = @"解锁密码";
+            tf.secureTextEntry = YES;
+        }];
+        [a addAction:[UIAlertAction actionWithTitle:@"保存"
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                NSString *pw = a.textFields.firstObject.text;
+                if (pw.length)
+                    [NSUserDefaults.standardUserDefaults setObject:pw forKey:kPasswordKey];
+            }]];
+        [a addAction:[UIAlertAction actionWithTitle:@"稍后再说"
+            style:UIAlertActionStyleCancel handler:nil]];
+    } else {
+        [a addAction:[UIAlertAction actionWithTitle:@"知道了"
+            style:UIAlertActionStyleDefault handler:nil]];
+    }
     [vc presentViewController:a animated:YES completion:nil];
 }
 
-__attribute__((constructor))
+static MFSearchUnlockObserver *gObserver = nil;
 static void MFSearchUnlockInit(void) {
     @autoreleasepool {
-        static MFSearchUnlockObserver *observer = nil;
-        observer = [MFSearchUnlockObserver new];
+        if (gObserver) return;
+        gObserver = [MFSearchUnlockObserver new];
         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
-        [nc addObserver:observer selector:@selector(textChanged:)
+        [nc addObserver:gObserver selector:@selector(textChanged:)
                    name:UITextFieldTextDidChangeNotification object:nil];
-        [nc addObserver:observer selector:@selector(didEnterBackground:)
+        [nc addObserver:gObserver selector:@selector(didEnterBackground:)
                    name:UIApplicationDidEnterBackgroundNotification object:nil];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ (void)observer; MFShowSetupIfNeeded(); });
+        // Load proof ~2s after launch (first 3 launches, or until a
+        // password is set) so the user can tell "not loaded" apart
+        // from "listener did not fire".
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ MFShowLoadProof(20); });
     }
 }
+__attribute__((constructor))
+static void MFSearchUnlockCtor(void) { MFSearchUnlockInit(); }

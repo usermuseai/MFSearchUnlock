@@ -16,7 +16,9 @@ extern NSString *const UIApplicationDidEnterBackgroundNotification;
 @interface UIResponder : NSObject
 - (BOOL)resignFirstResponder;
 @end
+@class UIWindow;
 @interface UIView : UIResponder
+@property (readonly, strong) UIWindow *window;
 @property (readonly, strong) NSArray<UIView *> *subviews;
 @property (readonly, strong) UIView *superview;
 @end

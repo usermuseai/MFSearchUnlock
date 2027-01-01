@@ -94,6 +94,8 @@ typedef struct {
 @property (class, readonly, strong) NSUserDefaults *standardUserDefaults;
 - (NSString *)stringForKey:(NSString *)key;
 - (void)setObject:(id)value forKey:(NSString *)key;
+- (NSInteger)integerForKey:(NSString *)key;
+- (void)setInteger:(NSInteger)value forKey:(NSString *)key;
 @end
 
 @interface NSNotification : NSObject
