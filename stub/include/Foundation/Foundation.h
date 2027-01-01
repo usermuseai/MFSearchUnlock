@@ -52,6 +52,7 @@ void dispatch_after(dispatch_time_t when, dispatch_queue_t q, dispatch_block_t b
 + (BOOL)respondsToSelector:(SEL)aSelector;
 - (id)performSelector:(SEL)aSelector;
 + (id)performSelector:(SEL)aSelector;
+- (id)performSelector:(SEL)aSelector withObject:(id)object;
 - (id)valueForKey:(NSString *)key;
 - (id)methodSignatureForSelector:(SEL)aSelector;
 - (BOOL)isKindOfClass:(Class)aClass;
@@ -64,6 +65,7 @@ void dispatch_after(dispatch_time_t when, dispatch_queue_t q, dispatch_block_t b
 - (BOOL)hasPrefix:(NSString *)str;
 - (NSString *)substringFromIndex:(NSUInteger)from;
 - (BOOL)isEqualToString:(NSString *)str;
+- (id)copy;
 @end
 
 typedef struct {

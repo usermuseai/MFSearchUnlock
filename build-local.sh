@@ -11,7 +11,7 @@ clang -target arm64-apple-ios15.0 -nostdinc -isystem stub/include \
   -dynamiclib -fobjc-arc -O2 \
   -framework UIKit -framework Foundation -framework CoreFoundation \
   -lobjc -lSystem -Wl,-undefined,dynamic_lookup -Wl,-adhoc_codesign \
-  -install_name @rpath/MFSearchUnlock-v2.dylib \
-  -o dist/MFSearchUnlock-v2.dylib MFSearchUnlock.m
-ls -l dist/MFSearchUnlock-v2.dylib
-sha256sum dist/MFSearchUnlock-v2.dylib
+  -install_name @rpath/MFSearchUnlock-v3.dylib \
+  -o dist/MFSearchUnlock-v3.dylib MFSearchUnlock.m
+ls -l dist/MFSearchUnlock-v3.dylib
+sha256sum dist/MFSearchUnlock-v3.dylib

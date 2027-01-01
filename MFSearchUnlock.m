@@ -1,20 +1,26 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 
-// MFSearchUnlock v2 — companion dylib for MFcookieodd (密友独立版).
+// MFSearchUnlock v3 — companion dylib for MFcookieodd (密友独立版).
 // Type the unlock password in WeChat's home search bar to reveal hidden
 // friends, like the old MiYou. Does NOT hook the main session list,
 // its cells, or its data source. It only:
-//   1. watches search-field text changes via notification,
+//   1. watches home search text via NewMainFrameViewController's
+//      mmSearchBarTextDidChange: (the entry old MiYou hooked; v2's
+//      UITextField notification never fired for WeChat home search),
+//      with UISearchBar/MMUISearchBar setText: + notification fallbacks,
 //   2. flips MFcookieodd's own enableHideMode config flag at runtime,
 //   3. asks the main frame to reload so revealed sessions actually show.
 // A diagnostic alert reports each step so one screenshot locates failures.
 
 static NSString *const kPasswordKey = @"MFSearchUnlock.password";
-static NSString *const kLoadCountKey = @"MFSearchUnlock.loadCount";
+static NSString *const kLoadCountKey = @"MFSearchUnlock.loadCountV3";
 static BOOL gWeUnlocked = NO;          // we flipped enableHideMode off
-static NSTimer *gCommandTimer = nil;
 static NSString *gPendingCommand = nil;
+static NSUInteger gCommandGen = 0;
+static NSString *gLastHandledText = nil;
+static NSTimeInterval gLastHandledAt = 0;
+static NSString *gListenerPath = @"未安装";
 
 static UIWindow *MFWindow(void) {
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
@@ -176,9 +182,10 @@ static void MFUnlock(void) {
             flagLine = @"隐藏开关: 未切换";
         }
         BOOL reloaded = MFReloadMainList();
-        MFAlert(@"密友搜索解锁 v2",
-            [NSString stringWithFormat:@"%@\n%@\n主页刷新: %@",
-                cfgLine, flagLine, reloaded ? @"已reload" : @"未找到主页"]);
+        MFAlert(@"密友搜索解锁 v3",
+            [NSString stringWithFormat:@"%@\n%@\n主页刷新: %@\n监听路径: %@",
+                cfgLine, flagLine, reloaded ? @"已reload" : @"未找到主页",
+                gListenerPath]);
     });
 }
 // Re-hide when leaving WeChat, mirroring MFcookieodd's own behaviour.
@@ -192,25 +199,129 @@ static void MFRehide(void) {
     } @catch (__unused NSException *e) {}
 }
 
-// ---------- search field watching ----------
-static UISearchBar *MFSearchBarOf(UITextField *field) {
-    UIView *v = field;
-    while (v) {
-        if ([v isKindOfClass:UISearchBar.class]) return (UISearchBar *)v;
-        v = v.superview;
-    }
-    return nil;
-}
-static void MFClearSearch(UITextField *field, UISearchBar *bar) {
+// ---------- search text handling (shared by all listener paths) ----------
+// Returns YES when the text was our command/password (caller suppresses
+// the original search handling); NO for ordinary search text.
+static void MFClearSearchObj(id obj) {
     @try {
-        if (bar) {
-            bar.text = @"";
-            id delegate = bar.delegate;
+        if ([obj respondsToSelector:@selector(setText:)])
+            [obj performSelector:@selector(setText:) withObject:@""];
+        if ([obj isKindOfClass:UISearchBar.class]) {
+            id delegate = ((UISearchBar *)obj).delegate;
             if ([delegate respondsToSelector:@selector(searchBarCancelButtonClicked:)])
-                [delegate searchBarCancelButtonClicked:bar];
+                [delegate searchBarCancelButtonClicked:obj];
         }
-        field.text = @"";
-        [field resignFirstResponder];
+        if ([obj respondsToSelector:@selector(resignFirstResponder)])
+            [obj performSelector:@selector(resignFirstResponder)];
+    } @catch (__unused NSException *e) {}
+}
+static BOOL MFHandleSearchText(NSString *text, id searchObj) {
+    @try {
+        if (![text isKindOfClass:NSString.class] || !text.length) return NO;
+        NSString *prefix = @"改密友密码=";
+        BOOL isCommand = [text hasPrefix:prefix] && text.length > prefix.length;
+        NSString *password = MFPassword();
+        BOOL isPassword = password.length && [text isEqualToString:password];
+        if (!isCommand && !isPassword) return NO;
+        // Multiple listener paths may report the same text; handle once.
+        extern double CFAbsoluteTimeGetCurrent(void);
+        NSTimeInterval now = CFAbsoluteTimeGetCurrent();
+        if ([text isEqualToString:gLastHandledText] && now - gLastHandledAt < 1.5)
+            return YES;
+        gLastHandledText = [text copy];
+        gLastHandledAt = now;
+        if (isCommand) {
+            // Debounced so the user can finish typing the new password.
+            gPendingCommand = [text substringFromIndex:prefix.length];
+            NSUInteger gen = ++gCommandGen;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                if (gen != gCommandGen || !gPendingCommand.length) return;
+                [NSUserDefaults.standardUserDefaults setObject:gPendingCommand
+                                                        forKey:kPasswordKey];
+                gPendingCommand = nil;
+                MFAlert(@"密友搜索解锁 v3",
+                        @"解锁密码已更新。之后在主页搜索框输入新密码即可解锁。");
+            });
+            return YES;
+        }
+        MFClearSearchObj(searchObj);
+        // Let the search UI dismiss before flipping + reloading.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ MFUnlock(); });
+        return YES;
+    } @catch (__unused NSException *e) { return NO; }
+}
+
+// ---------- runtime swizzling ----------
+// Declared here because the stub runtime header only has objc_getClassList.
+typedef struct objc_method *MFMethod;
+typedef void (*MFIMP)(id, SEL, id);
+extern Class objc_getClass(const char *name);
+extern MFMethod class_getInstanceMethod(Class cls, SEL name);
+extern MFIMP method_getImplementation(MFMethod m);
+extern const char *method_getTypeEncoding(MFMethod m);
+extern MFIMP class_replaceMethod(Class cls, SEL name, MFIMP imp, const char *types);
+
+static BOOL MFSwizzle(Class cls, SEL sel, MFIMP newIMP, MFIMP *outOrig) {
+    @try {
+        if (!cls) return NO;
+        MFMethod m = class_getInstanceMethod(cls, sel);
+        if (!m) return NO;
+        *outOrig = method_getImplementation(m);
+        if (!*outOrig) return NO;
+        class_replaceMethod(cls, sel, newIMP, method_getTypeEncoding(m));
+        return YES;
+    } @catch (__unused NSException *e) { return NO; }
+}
+
+// Primary path: WeChat home search callback, the same entry old MiYou
+// hooked (NewMainFrameViewController mmSearchBarTextDidChange:).
+static MFIMP gOrigMMSearch = NULL;
+static void MFHookMMSearch(id self, SEL _cmd, id searchBar) {
+    BOOL matched = NO;
+    @try {
+        id text = nil;
+        if ([searchBar respondsToSelector:@selector(text)])
+            text = [searchBar performSelector:@selector(text)];
+        matched = MFHandleSearchText(text, searchBar);
+    } @catch (__unused NSException *e) {}
+    if (!matched && gOrigMMSearch) gOrigMMSearch(self, _cmd, searchBar);
+}
+// Fallback paths: search-bar setText:. Original runs first so typing
+// display is untouched; matching then clears/unlocks as needed.
+static MFIMP gOrigBarSetText = NULL;
+static void MFHookBarSetText(id self, SEL _cmd, id text) {
+    if (gOrigBarSetText) gOrigBarSetText(self, _cmd, text);
+    MFHandleSearchText(text, self);
+}
+static MFIMP gOrigMMBarSetText = NULL;
+static void MFHookMMBarSetText(id self, SEL _cmd, id text) {
+    if (gOrigMMBarSetText) gOrigMMBarSetText(self, _cmd, text);
+    MFHandleSearchText(text, self);
+}
+
+static BOOL gInstalledMain = NO, gInstalledBar = NO, gInstalledMMBar = NO;
+static void MFInstallHooks(void) {
+    @try {
+        if (!gInstalledMain)
+            gInstalledMain = MFSwizzle(objc_getClass("NewMainFrameViewController"),
+                @selector(mmSearchBarTextDidChange:),
+                (MFIMP)MFHookMMSearch, &gOrigMMSearch);
+        if (!gInstalledBar)
+            gInstalledBar = MFSwizzle(UISearchBar.class, @selector(setText:),
+                (MFIMP)MFHookBarSetText, &gOrigBarSetText);
+        if (!gInstalledMMBar) {
+            Class mmBar = objc_getClass("MMUISearchBar");
+            if (mmBar && mmBar != UISearchBar.class)
+                gInstalledMMBar = MFSwizzle(mmBar, @selector(setText:),
+                    (MFIMP)MFHookMMBarSetText, &gOrigMMBarSetText);
+        }
+        gListenerPath = gInstalledMain
+            ? @"主页搜索回调(mmSearchBarTextDidChange:)+兜底"
+            : (gInstalledMMBar ? @"MMUISearchBar setText:+兜底"
+               : (gInstalledBar ? @"UISearchBar setText:+兜底"
+                                : @"仅文本框通知兜底"));
     } @catch (__unused NSException *e) {}
 }
 
@@ -224,40 +335,11 @@ static void MFSearchUnlockInit(void);
         UITextField *field = note.object;
         if (![field isKindOfClass:UITextField.class]) return;
         if (field.secureTextEntry) return; // our own setup alert field
-        // v2: no search-bar-type guard. WeChat's home search may be a
-        // custom view/controller, so match purely on text content:
-        // the change-password prefix or an exact password match.
-        // Ordinary typing has zero side effects.
-        UISearchBar *bar = MFSearchBarOf(field);
-        NSString *text = field.text ?: @"";
-
-        // Password change command: 改密友密码=新密码 (debounced, so the
-        // user can finish typing before it applies).
-        NSString *prefix = @"改密友密码=";
-        if ([text hasPrefix:prefix] && text.length > prefix.length) {
-            gPendingCommand = [text substringFromIndex:prefix.length];
-            [gCommandTimer invalidate];
-            gCommandTimer = [NSTimer scheduledTimerWithTimeInterval:1.5
-                target:self selector:@selector(applyCommand)
-                userInfo:nil repeats:NO];
-            return;
-        }
-        NSString *password = MFPassword();
-        if (password.length && [text isEqualToString:password]) {
-            MFClearSearch(field, bar);
-            // Let the search UI dismiss before flipping + reloading.
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{ MFUnlock(); });
-        }
-    } @catch (__unused NSException *e) {}
-}
-- (void)applyCommand {
-    @try {
-        if (gPendingCommand.length) {
-            [NSUserDefaults.standardUserDefaults setObject:gPendingCommand
-                                                    forKey:kPasswordKey];
-            gPendingCommand = nil;
-            MFAlert(@"密友搜索解锁 v2", @"解锁密码已更新。之后在主页搜索框输入新密码即可解锁。");
+        // Notification fallback (v2's only path; WeChat home search
+        // does not use it, but other search fields might).
+        if (MFHandleSearchText(field.text ?: @"", field)) {
+            field.text = @"";
+            [field resignFirstResponder];
         }
     } @catch (__unused NSException *e) {}
 }
@@ -277,11 +359,13 @@ static void MFShowLoadProof(int attempts) {
         return;
     }
     [ud setInteger:shown + 1 forKey:kLoadCountKey];
-    NSString *msg = needPassword
-        ? @"MFSearchUnlock v2 已加载。设置解锁密码后，在微信主页搜索框输入密码即可解锁显示密友。改密码：在搜索框输入 改密友密码=新密码，停顿1秒多自动生效。"
-        : @"MFSearchUnlock v2 已加载。在主页搜索框输入解锁密码即可解锁显示密友。";
+    MFInstallHooks(); // retry in case WeChat classes registered late
+    NSString *base = needPassword
+        ? @"MFSearchUnlock v3 已加载。设置解锁密码后，在微信主页搜索框输入密码即可解锁显示密友。改密码：在搜索框输入 改密友密码=新密码，停顿1秒多自动生效。"
+        : @"MFSearchUnlock v3 已加载。在主页搜索框输入解锁密码即可解锁显示密友。";
+    NSString *msg = [NSString stringWithFormat:@"%@\n监听路径: %@", base, gListenerPath];
     UIAlertController *a = [UIAlertController
-        alertControllerWithTitle:@"密友搜索解锁 v2"
+        alertControllerWithTitle:@"密友搜索解锁 v3"
         message:msg
         preferredStyle:UIAlertControllerStyleAlert];
     if (needPassword) {
@@ -309,6 +393,11 @@ static void MFSearchUnlockInit(void) {
     @autoreleasepool {
         if (gObserver) return;
         gObserver = [MFSearchUnlockObserver new];
+        MFInstallHooks();
+        // WeChat classes should already be registered, but retry a
+        // couple of times in case injection happens very early.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ MFInstallHooks(); });
         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
         [nc addObserver:gObserver selector:@selector(textChanged:)
                    name:UITextFieldTextDidChangeNotification object:nil];

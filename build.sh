@@ -5,9 +5,9 @@ mkdir -p dist
 clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
   -dynamiclib -fobjc-arc -O2 -Wall \
   -framework UIKit -framework Foundation \
-  -install_name @rpath/MFSearchUnlock-v2.dylib \
-  -o dist/MFSearchUnlock-v2.dylib MFSearchUnlock.m
-codesign -f -s - dist/MFSearchUnlock-v2.dylib || true
-ls -l dist/MFSearchUnlock-v2.dylib
-shasum -a 256 dist/MFSearchUnlock-v2.dylib
-file dist/MFSearchUnlock-v2.dylib
+  -install_name @rpath/MFSearchUnlock-v3.dylib \
+  -o dist/MFSearchUnlock-v3.dylib MFSearchUnlock.m
+codesign -f -s - dist/MFSearchUnlock-v3.dylib || true
+ls -l dist/MFSearchUnlock-v3.dylib
+shasum -a 256 dist/MFSearchUnlock-v3.dylib
+file dist/MFSearchUnlock-v3.dylib
