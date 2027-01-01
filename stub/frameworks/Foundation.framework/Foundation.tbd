@@ -1,0 +1,11 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/Foundation.framework/Foundation'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ _NSStringFromClass, _NSSelectorFromString ]
+    objc-classes: [ NSArray, NSMutableArray, NSException, NSInvocation,
+                    NSMethodSignature, NSNotification, NSNotificationCenter,
+                    NSConstantArray, NSObject, NSSet, NSString, NSTimer, NSUserDefaults ]
+...

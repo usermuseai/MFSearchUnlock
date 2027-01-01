@@ -52,7 +52,7 @@ static id MFFindConfig(NSString **outClassName) {
     @try {
         int count = objc_getClassList(NULL, 0);
         if (count <= 0) return nil;
-        Class *classes = malloc(sizeof(Class) * count);
+        Class *classes = (Class *)malloc(sizeof(Class) * count);
         count = objc_getClassList(classes, count);
         id found = nil;
         for (int i = 0; i < count && !found; i++) {
@@ -261,8 +261,9 @@ static void MFShowSetupIfNeeded(void) {
         alertControllerWithTitle:@"密友搜索解锁 v1"
         message:@"设置解锁密码。之后在微信主页搜索框输入密码，即可解锁显示密友。改密码：在搜索框输入 改密友密码=新密码，停顿1秒多自动生效。"
         preferredStyle:UIAlertControllerStyleAlert];
+    NSString *placeholder = @"解锁密码";
     [a addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"解锁密码";
+        tf.placeholder = placeholder;
         tf.secureTextEntry = YES;
     }];
     [a addAction:[UIAlertAction actionWithTitle:@"保存"
@@ -288,6 +289,6 @@ static void MFSearchUnlockInit(void) {
         [nc addObserver:observer selector:@selector(didEnterBackground:)
                    name:UIApplicationDidEnterBackgroundNotification object:nil];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ MFShowSetupIfNeeded(); });
+                       dispatch_get_main_queue(), ^{ (void)observer; MFShowSetupIfNeeded(); });
     }
 }
